@@ -1,0 +1,29 @@
+name: rust-qa
+on:
+  pull_request:
+    paths:
+      - 'rust-qa/**'
+      - '.github/workflows/rust-qa.yml'
+permissions:
+  contents: read
+jobs:
+  state-machine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record actual Rust version
+        run: rustc --version && cargo --version
+      - name: Capture the declared gate with WinCreator Standard
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-proof"
+          python3 skill/wincreator/scripts/quick_prove.py "Rust QA kernel passes its declared state-machine test suite" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-proof/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-proof/attestations" -- cargo test --manifest-path rust-qa/Cargo.toml --locked
+      - name: Retain evidence for separate review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-qa-pending-proof
+          path: ${{ runner.temp }}/qa-proof
+          if-no-files-found: warn
