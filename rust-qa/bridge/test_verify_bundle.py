@@ -32,15 +32,19 @@ class BridgeTests(unittest.TestCase):
         git("add", "fixture.txt")
         git("commit", "-qm", "fixture")
         self.revision = git("rev-parse", "HEAD")
-        self.ledger = self.root / "PROOF_LEDGER.md"
+        self.command = (sys.executable, "-c", "print('fixture')")
+        self.capture_for("Q1")
+
+    def capture_for(self, claim_id):
+        self.claim_id = claim_id
+        self.ledger = self.root / (claim_id + "-PROOF_LEDGER.md")
         self.ledger.write_text(
             "| ID | Level | Claim | Gate (what proves it) | Status | Evidence |\n"
             "|----|-------|-------|------------------------|--------|----------|\n"
-            "| Q1 | Micro | prints fixture | python fixture | CLAIMED | |\n",
+            f"| {claim_id} | Micro | prints fixture | python fixture | CLAIMED | |\n",
             encoding="utf-8")
-        self.command = (sys.executable, "-c", "print('fixture')")
         self.capture, path, code = wc.run_and_attest(
-            "Q1", self.command, ledger=str(self.ledger), cwd=str(self.project),
+            claim_id, self.command, ledger=str(self.ledger), cwd=str(self.project),
             attest_dir=str(self.root / "attestations"), builder="fixture-builder",
             tier="standard", quiet=True)
         self.assertEqual(code, 0)
@@ -58,7 +62,7 @@ class BridgeTests(unittest.TestCase):
             self.path, verdict, "fixture-skeptic", ledger=str(self.ledger),
             challenge="fixture challenge, not independent review",
             challenge_packet=str(pp), automatic=automatic)
-        return Expected(self.remote, self.revision, "Q1", "prints fixture",
+        return Expected(self.remote, self.revision, self.claim_id, "prints fixture",
                         self.command, "fixture-builder", "fixture-skeptic",
                         self.capture["digest"]["value"], review["digest"]["value"])
 
