@@ -163,6 +163,7 @@ impl<V: ProofVerifier> Engine<V> {
         e.capture_id = Some(c.artifact_id);
         e.status = match c.result {
             CaptureResult::Passed => Status::AwaitingReview,
+            CaptureResult::Error => Status::Escalated,
             _ if e.attempt >= 2 => Status::Escalated,
             _ => Status::Failed,
         };
@@ -300,6 +301,14 @@ mod tests {
         let t2 = e.start("a","builder").unwrap();
         assert_eq!(e.capture(cap(&t,"c2",CaptureResult::Passed)),Err(Error::BindingMismatch));
         assert_eq!(e.capture(cap(&t2,"c1",CaptureResult::Passed)),Err(Error::ReplayedArtifact));
+    }
+    #[test] fn capture_error_quarantines_uncertain_effect() {
+        let mut e = engine();
+        let t = e.start("a","builder").unwrap();
+        e.capture(cap(&t,"error",CaptureResult::Error)).unwrap();
+        assert_eq!(e.status("a"),Ok(Status::Escalated));
+        assert_eq!(e.retry("a"),Err(Error::InvalidTransition));
+        assert!(e.ready().is_empty());
     }
     #[test] fn uncertain_execution_never_retries() {
         let mut e = engine();
