@@ -1,9 +1,6 @@
 name: rust-qa
 on:
-  pull_request:
-    paths:
-      - 'rust-qa/**'
-      - '.github/workflows/rust-qa.yml'
+  workflow_call:
 permissions:
   contents: read
 jobs:
