@@ -34,3 +34,43 @@ jobs:
           name: rust-qa-pending-proof
           path: ${{ runner.temp }}/qa-proof
           if-no-files-found: warn
+  veor-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: winterbim/veor
+          ref: 87a6fb35ae2203baf2af83abe0ab20cc05e2bb32
+          path: _veor
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned VEOR dependencies without install scripts
+        working-directory: _veor
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Record actual VEOR revision
+        working-directory: _veor
+        run: git rev-parse HEAD
+      - name: Capture actual VEOR boundary and receipt tests
+        env:
+          VEOR_ROOT: ${{ github.workspace }}/_veor
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-veor"
+          python3 -B skill/wincreator/scripts/quick_prove.py "Pinned VEOR live gateway receipts pass the declared binding and isolation-refusal tests" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-veor/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-veor/attestations" -- python3 -B rust-qa/bridge/live_veor.py
+      - name: Retain live gateway evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-veor-pending-proof
+          path: |
+            ${{ runner.temp }}/qa-veor
+            _veor/evidence/current/self-allow-receipt.json
+            _veor/evidence/current/self-allow-receipt.pub.pem
+            _veor/evidence/current/self-deny-receipt.json
+            _veor/evidence/current/self-deny-receipt.pub.pem
+          if-no-files-found: warn
