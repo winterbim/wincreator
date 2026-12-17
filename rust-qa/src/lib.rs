@@ -196,6 +196,16 @@ impl<V: ProofVerifier> Engine<V> {
         e.capture_id = None;
         Ok(())
     }
+    /// A crash or uncertain effect is not a verified failure. Quarantine it:
+    /// no automatic retry and no dependent task may treat it as evidenced.
+    pub fn interrupt(&mut self, id: &str) -> Result<(), Error> {
+        let e = self.entries.get_mut(id).ok_or(Error::UnknownTask)?;
+        if !matches!(e.status, Status::Running | Status::AwaitingReview) {
+            return Err(Error::InvalidTransition);
+        }
+        e.status = Status::Escalated;
+        Ok(())
+    }
     pub fn all_evidenced(&self) -> bool {
         self.entries.values().all(|e| e.status == Status::Evidenced)
     }
@@ -290,6 +300,15 @@ mod tests {
         let t2 = e.start("a","builder").unwrap();
         assert_eq!(e.capture(cap(&t,"c2",CaptureResult::Passed)),Err(Error::BindingMismatch));
         assert_eq!(e.capture(cap(&t2,"c1",CaptureResult::Passed)),Err(Error::ReplayedArtifact));
+    }
+    #[test] fn uncertain_execution_never_retries() {
+        let mut e = engine();
+        let t = e.start("a","builder").unwrap();
+        e.interrupt("a").unwrap();
+        assert_eq!(e.status("a"),Ok(Status::Escalated));
+        assert_eq!(e.retry("a"),Err(Error::InvalidTransition));
+        assert_eq!(e.capture(cap(&t,"late",CaptureResult::Passed)),Err(Error::InvalidTransition));
+        assert!(e.ready().is_empty());
     }
     #[test] fn two_failures_escalate() {
         let mut e = engine();
