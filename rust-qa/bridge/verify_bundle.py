@@ -54,66 +54,103 @@ def regular(path):
     return path
 
 
-def verify_bundle(directory: Path, ledger: Path, expected: Expected) -> Verified:
-    """Verify completed Standard/Regulated capture + review, not semantic truth.
+@dataclass(frozen=True)
+class CaptureExpected:
+    project_remote: str
+    revision: str
+    claim_id: str
+    claim: str
+    command: tuple[str, ...]
+    builder: str
+    capture_digest: str
 
-    No raw user-controlled paths may reach this function. Authentication and
-    replay protection across runs belong to the host. A completed review with
-    INSUFFICIENT/DISPROVEN is returned as such, never promoted.
-    """
-    require(isinstance(expected, Expected), "trusted expectations required")
-    require(all(re.fullmatch(r"[0-9a-f]{64}", x) for x in
-                (expected.capture_digest, expected.review_digest)), "invalid digest pin")
+
+def _read_capture(directory, expected):
+    require(isinstance(expected, (CaptureExpected, Expected)), "trusted expectations required")
+    require(bool(re.fullmatch(r"[0-9a-f]{64}", expected.capture_digest)), "invalid digest pin")
     require(bool(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", expected.revision)),
             "invalid revision")
     require(bool(expected.project_remote and expected.claim_id and expected.claim.strip()
-                 and expected.command and expected.builder and expected.reviewer),
-            "missing expected binding")
-    require(expected.builder != expected.reviewer, "same identity")
+                 and expected.command and expected.builder), "missing expected binding")
     directory = Path(directory)
     capture = regular(directory / "attestation.json")
-    review = regular(directory / "review.json")
-    ledger = regular(ledger)
+    c = wc._load_json(capture)
+    wc.validate_attestation_document(c)
+    p = c["payload"]
+    require(c["digest"]["value"] == expected.capture_digest
+            and wc.canonical_digest(p) == expected.capture_digest, "capture pin mismatch")
+    require(p["policy"]["tier"] in ("standard", "regulated"), "review tier insufficient")
+    require(p["git"].get("available") is True
+            and p["git"].get("dirty") is False
+            and p["git"].get("commit") == expected.revision
+            and p["git"].get("remote") == expected.project_remote, "project/revision mismatch")
+    require(p["claim"]["id"] == expected.claim_id and p["claim"]["text"] == expected.claim,
+            "claim mismatch")
+    require(tuple(p["command"]) == expected.command, "command mismatch")
+    require(p["builder"] == expected.builder, "identity mismatch")
+    require(not p["files"], "external attested files not supported in this bridge")
+    for name in ("stdout", "stderr"):
+        require(p[name]["path"] == name + ".log", "unexpected log path")
+        require(p[name]["body_stored"] is True and p[name]["truncated"] is False,
+                "incomplete retained log")
+        regular(directory / p[name]["path"])
+    ok, errors = wc.verify_attestation(str(capture))
+    require(ok, "native capture verification: " + "; ".join(errors))
+    status = p["capture"]["status"]
+    code = p["capture"]["exit_code"]
+    require(status in ("CAPTURED_PASS", "CAPTURED_FAIL", "CAPTURE_ERROR"), "invalid capture status")
+    if status == "CAPTURED_PASS":
+        require(type(code) is int and code == 0, "inconsistent passing capture")
+    if status == "CAPTURED_FAIL":
+        require(type(code) is int and code != 0, "inconsistent failing capture")
+    return capture, p
+
+
+def verify_capture_only(directory, ledger, expected: CaptureExpected):
+    """Verify a capture before review; a passing capture is still pending."""
     try:
-        # Match trusted pins before letting native verification inspect paths.
-        c = wc._load_json(capture)
+        require(isinstance(expected, CaptureExpected), "trusted capture expectations required")
+        capture, p = _read_capture(directory, expected)
+        ledger = regular(ledger)
+        row = wc.read_claim(str(ledger), expected.claim_id)
+        require(row["row_sha256"] == p["claim"]["row_sha256"], "ledger claim mismatch")
+        expected_status = {"CAPTURED_PASS": "PENDING", "CAPTURED_FAIL": "DISPROVEN",
+                           "CAPTURE_ERROR": "BLOCKED"}[p["capture"]["status"]]
+        require(row["status"] == expected_status, "ledger capture status mismatch")
+        require(row["evidence"] == wc.capture_evidence_sentence(
+            p, str(capture), expected.capture_digest, p["environment"]["cwd"]),
+            "ledger does not bind this exact capture")
+        return p["capture"]["status"]
+    except Rejected:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise Rejected("malformed or unreadable capture") from error
+
+
+def verify_bundle(directory: Path, ledger: Path, expected: Expected) -> Verified:
+    """Verify completed Standard/Regulated capture + review, not semantic truth."""
+    try:
+        require(isinstance(expected, Expected), "trusted expectations required")
+        require(bool(re.fullmatch(r"[0-9a-f]{64}", expected.review_digest)), "invalid digest pin")
+        require(bool(expected.reviewer) and expected.builder != expected.reviewer, "same identity")
+        capture, p = _read_capture(directory, expected)
+        directory = Path(directory)
+        review = regular(directory / "review.json")
+        ledger = regular(ledger)
         r = wc._load_json(review)
-        wc.validate_attestation_document(c)
         wc.validate_review_document(r)
-        p, q = c["payload"], r["payload"]
-        require(c["digest"]["value"] == expected.capture_digest
-                and wc.canonical_digest(p) == expected.capture_digest, "capture pin mismatch")
+        q = r["payload"]
         require(r["digest"]["value"] == expected.review_digest
                 and wc.canonical_digest(q) == expected.review_digest, "review pin mismatch")
-        require(p["policy"]["tier"] in ("standard", "regulated"), "review tier insufficient")
-        require(p["git"].get("available") is True
-                and p["git"].get("dirty") is False
-                and p["git"].get("commit") == expected.revision
-                and p["git"].get("remote") == expected.project_remote, "project/revision mismatch")
-        require(p["claim"]["id"] == expected.claim_id and p["claim"]["text"] == expected.claim,
-                "claim mismatch")
-        require(tuple(p["command"]) == expected.command, "command mismatch")
-        require(p["builder"] == expected.builder and q["reviewer"] == expected.reviewer,
-                "identity mismatch")
+        require(q["reviewer"] == expected.reviewer, "identity mismatch")
         require(q["automatic"] is False, "automatic review refused")
         require(q["capture_status"] == p["capture"]["status"], "capture status mismatch")
-        require(not p["files"], "external attested files not supported in this bridge")
-        for name in ("stdout", "stderr"):
-            require(p[name]["path"] == name + ".log", "unexpected log path")
-            require(p[name]["body_stored"] is True and p[name]["truncated"] is False,
-                    "incomplete retained log")
-            regular(directory / p[name]["path"])
         binding = q.get("challenge_packet")
         require(isinstance(binding, dict) and binding.get("path") == "challenge-packet.json",
                 "invalid challenge packet path")
         packet = regular(directory / "challenge-packet.json")
-        # Use the real native verifiers, not a local reimplementation.
-        ok, errors = wc.verify_attestation(str(capture))
-        require(ok, "native capture verification: " + "; ".join(errors))
         ok, errors = wc.verify_review(str(review), str(capture))
         require(ok, "native review verification: " + "; ".join(errors))
-        # Verify the retained packet equals the native projection, not merely
-        # a self-consistent packet with the same claim and capture digest.
         actual = cp.load_packet(str(packet))
         require(actual == cp.create_packet(str(capture)), "challenge projection mismatch")
         row = wc.read_claim(str(ledger), expected.claim_id)
