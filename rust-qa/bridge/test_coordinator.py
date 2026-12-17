@@ -3,6 +3,10 @@ Only fixture identities/authority pins are used. No production authorization.
 """
 import os
 import unittest
+import json
+from pathlib import Path
+import subprocess
+import sys
 
 from coordinator import Coordinator, sha
 import test_verify_bundle as fixture_module
@@ -47,6 +51,20 @@ class CoordinatorTests(unittest.TestCase):
         return self.host.ingest(run or self.plan["run"], pin or self.pin, task,
                                 f.directory, f.ledger, expected.capture_digest,
                                 expected.review_digest)
+
+    def test_operator_cli(self):
+        command=[sys.executable,"-B",str(Path(__file__).with_name("qa.py")),
+                 "--db",str(self.database),"--binary",self.binary]
+        result=subprocess.run(command+["status","--run","run-1","--pin",self.pin],
+                              text=True,capture_output=True,check=True)
+        self.assertEqual(json.loads(result.stdout),{"Q1":"Pending"})
+        result=subprocess.run(command+["reserve","--run","run-1","--pin",self.pin,"--task","Q1"],
+                              text=True,capture_output=True,check=True)
+        self.assertTrue(json.loads(result.stdout)["claim_id"].startswith("Q-"))
+        self.assertEqual(self.host.status("run-1",self.pin),{"Q1":"Running"})
+        result=subprocess.run(command+["status","--run","run-1","--pin","0"*64],
+                              text=True,capture_output=True)
+        self.assertEqual(result.returncode,2)
 
     def test_roundtrip_and_restart(self):
         ticket = self.reserve()
