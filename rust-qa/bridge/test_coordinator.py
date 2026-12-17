@@ -7,13 +7,13 @@ import tempfile
 import unittest
 
 from coordinator import Coordinator, sha
-from test_verify_bundle import BridgeTests
+import test_verify_bundle as fixture_module
 from verify_bundle import Rejected
 
 
 class CoordinatorTests(unittest.TestCase):
     def setUp(self):
-        self.fixture = BridgeTests("test_native_roundtrip")
+        self.fixture = fixture_module.BridgeTests("test_native_roundtrip")
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.root = self.fixture.root
