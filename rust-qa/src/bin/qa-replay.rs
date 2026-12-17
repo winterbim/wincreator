@@ -56,6 +56,7 @@ fn run(input:&str)->Result<String,String> {
                 engine.review(Review{ticket:t,capture_id:(*capture).into(),artifact_id:(*artifact).into(),reviewer:(*reviewer).into(),verdict}).map_err(err)?;
             }
             ["X",id] => engine.retry(id).map_err(err)?,
+            ["I",id] => { engine.interrupt(id).map_err(err)?; active=None; }
             _ => return Err("invalid transition".into()),
         }
     }
