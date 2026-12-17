@@ -20,9 +20,13 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/qa-proof"
           python3 skill/wincreator/scripts/quick_prove.py "Rust QA kernel passes its declared state-machine test suite" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-proof/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-proof/attestations" -- cargo test --manifest-path rust-qa/Cargo.toml --locked
+      - name: Build Rust projection binary
+        run: cargo build --manifest-path rust-qa/Cargo.toml --locked --bin qa-replay
       - name: Capture the native WinCreator bridge integration tests
+        env:
+          QA_REPLAY_BINARY: ${{ github.workspace }}/rust-qa/target/debug/qa-replay
         run: |
-          python3 skill/wincreator/scripts/quick_prove.py "The read-only bridge rejects the declared proof substitution cases" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-proof/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-proof/attestations" -- python3 -B -m unittest discover -s rust-qa/bridge -p 'test_*.py' -v
+          python3 skill/wincreator/scripts/quick_prove.py "The native bridge and durable Rust coordinator pass the declared integration tests" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-proof/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-proof/attestations" -- python3 -B -m unittest discover -s rust-qa/bridge -p 'test_*.py' -v
       - name: Retain evidence for separate review
         if: always()
         uses: actions/upload-artifact@v4
