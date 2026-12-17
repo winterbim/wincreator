@@ -8,6 +8,7 @@ from pathlib import Path
 import hashlib
 import json
 import re
+import secrets
 import sqlite3
 import subprocess
 
@@ -82,6 +83,11 @@ class Coordinator:
           wire TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS artifacts(
           digest TEXT PRIMARY KEY, batch INTEGER NOT NULL REFERENCES batches(seq));
+        CREATE TABLE IF NOT EXISTS reservations(
+          run TEXT NOT NULL REFERENCES runs(run), task TEXT NOT NULL,
+          attempt INTEGER NOT NULL, claim_id TEXT NOT NULL UNIQUE,
+          finished INTEGER NOT NULL DEFAULT 0, interruption TEXT,
+          PRIMARY KEY(run,task,attempt));
         """)
 
     def close(self):
@@ -129,32 +135,100 @@ class Coordinator:
         finally:
             self.db.execute("ROLLBACK")
 
-    def ingest(self, run, approved_pin, task_id, directory, ledger, capture_pin, review_pin):
-        """One atomic batch. Pins MUST be independently authenticated by host."""
+    def ready(self, run, approved_pin):
+        self.db.execute("BEGIN")
+        try:
+            plan, wire = self._load(run, approved_pin)
+            states = self._project(plan, approved_pin, wire)
+            if any(s in ("Running", "AwaitingReview") for s in states.values()):
+                return []
+            return sorted(t["id"] for t in plan["tasks"]
+                          if states[t["id"]] in ("Pending", "Failed")
+                          and all(states[d] == "Evidenced" for d in t["deps"]))
+        finally:
+            self.db.execute("ROLLBACK")
+
+    def reserve(self, run, approved_pin, task_id):
+        """Persist the exact claim nonce before any execution.
+        The reservation is a coordination ticket, NOT effect authorization.
+        """
         self.db.execute("BEGIN IMMEDIATE")
         try:
             plan, wire = self._load(run, approved_pin)
             task = next((t for t in plan["tasks"] if t["id"] == task_id), None)
             require(task is not None, "unknown task")
             states = self._project(plan, approved_pin, wire)
-            require(states[task_id] in ("Pending", "Failed"), "task not ingestible")
-            expected = Expected(plan["remote"], plan["revision"], task_id, task["claim"],
+            require(states[task_id] in ("Pending", "Failed"), "task not reservable")
+            attempt = self.db.execute(
+                "SELECT COUNT(*) FROM reservations WHERE run=? AND task=?", (run,task_id)
+            ).fetchone()[0] + 1
+            require(attempt <= 2, "attempt limit")
+            claim_id = "Q-" + secrets.token_hex(16)
+            batch = ("X\t" + task_id + "\n" if states[task_id] == "Failed" else "")
+            batch += "\t".join(("S",task_id,task["builder"])) + "\n"
+            self._project(plan,approved_pin,wire+batch)
+            self.db.execute("INSERT INTO batches(run,wire) VALUES(?,?)",(run,batch))
+            self.db.execute("INSERT INTO reservations(run,task,attempt,claim_id) VALUES(?,?,?,?)",
+                            (run,task_id,attempt,claim_id))
+            self.db.execute("COMMIT")
+            return {"run":run,"plan_pin":approved_pin,"task":task_id,"attempt":attempt,
+                    "claim_id":claim_id,"claim":task["claim"],"command":task["command"],
+                    "builder":task["builder"],"reviewer":task["reviewer"],
+                    "revision":plan["revision"],"remote":plan["remote"],
+                    "gate_digest":sha(task["command"])}
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def interrupt(self,run,approved_pin,task_id,reason):
+        """Quarantine an uncertain execution; never silently retry it."""
+        require(isinstance(reason,str) and 0 < len(reason.strip()) <= 1024,
+                "interruption reason required")
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            plan,wire=self._load(run,approved_pin)
+            batch="I\t"+task_id+"\n"
+            require(ident(task_id),"invalid task")
+            states=self._project(plan,approved_pin,wire+batch)
+            updated=self.db.execute(
+                "UPDATE reservations SET finished=1,interruption=? WHERE run=? AND task=? AND finished=0",
+                (reason,run,task_id))
+            require(updated.rowcount==1,"missing active reservation")
+            self.db.execute("INSERT INTO batches(run,wire) VALUES(?,?)",(run,batch))
+            self.db.execute("COMMIT")
+            return states
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def ingest(self, run, approved_pin, task_id, directory, ledger, capture_pin, review_pin):
+        """One atomic batch for a previously reserved task.
+        Pins MUST be independently authenticated by host.
+        """
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            plan, wire = self._load(run, approved_pin)
+            task = next((t for t in plan["tasks"] if t["id"] == task_id), None)
+            require(task is not None, "unknown task")
+            states = self._project(plan, approved_pin, wire)
+            require(states[task_id] == "Running", "task not reserved")
+            active = self.db.execute(
+                "SELECT claim_id FROM reservations WHERE run=? AND task=? AND finished=0",
+                (run,task_id)).fetchall()
+            require(len(active)==1,"missing active reservation")
+            require(not self.db.execute(
+                "SELECT 1 FROM artifacts WHERE digest IN (?,?)",(capture_pin,review_pin)).fetchone(),
+                "artifact already consumed")
+            expected = Expected(plan["remote"], plan["revision"], active[0][0], task["claim"],
                                 tuple(task["command"]), task["builder"], task["reviewer"],
                                 capture_pin, review_pin)
             result = verify_bundle(directory, ledger, expected)
             cap, rev = result.capture_digest, result.review_digest
             require(cap != rev, "duplicate digest")
-            require(not self.db.execute(
-                "SELECT 1 FROM artifacts WHERE digest IN (?,?)", (cap, rev)).fetchone(),
-                "artifact already consumed")
             capture_state = {"CAPTURED_PASS": "Passed", "CAPTURED_FAIL": "Failed",
                              "CAPTURE_ERROR": "Error"}.get(result.capture_status)
             require(capture_state is not None, "unknown capture status")
-            lines = []
-            if states[task_id] == "Failed":
-                lines.append("X\t" + task_id)
-            lines += ["\t".join(("S", task_id, task["builder"])),
-                      "\t".join(("C", cap, capture_state))]
+            lines = ["\t".join(("C", cap, capture_state))]
             if capture_state == "Passed":
                 lines.append("\t".join(("V", cap, rev, result.reviewer, result.verdict)))
             batch = "\n".join(lines) + "\n"
@@ -162,6 +236,9 @@ class Coordinator:
             cursor = self.db.execute("INSERT INTO batches(run,wire) VALUES(?,?)", (run, batch))
             self.db.executemany("INSERT INTO artifacts VALUES(?,?)",
                                 [(cap, cursor.lastrowid), (rev, cursor.lastrowid)])
+            updated=self.db.execute("UPDATE reservations SET finished=1 WHERE claim_id=? AND finished=0",
+                                    (active[0][0],))
+            require(updated.rowcount==1,"reservation state changed")
             self.db.execute("COMMIT")
             return projected
         except BaseException:
