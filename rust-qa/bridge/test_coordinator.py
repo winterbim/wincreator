@@ -1,0 +1,94 @@
+"""End-to-end integration: real WinCreator artifacts + Rust + SQLite.
+Only fixture identities/authority pins are used. No production authorization.
+"""
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from coordinator import Coordinator, sha
+from test_verify_bundle import BridgeTests
+from verify_bundle import Rejected
+
+
+class CoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = BridgeTests("test_native_roundtrip")
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.root = self.fixture.root
+        self.binary = os.environ.get("QA_REPLAY_BINARY")
+        self.assertTrue(self.binary, "QA_REPLAY_BINARY must point to built Rust binary")
+        self.database = self.root / "qa.sqlite"
+        self.host = Coordinator(self.database, self.binary)
+        self.addCleanup(self.host.close)
+        f = self.fixture
+        self.task = {"id": "Q1", "claim": "prints fixture", "command": list(f.command),
+                     "builder": "fixture-builder", "reviewer": "fixture-skeptic", "deps": []}
+        self.plan = {"project": "fixture", "remote": f.remote, "revision": f.revision,
+                     "run": "run-1", "tasks": [self.task]}
+        self.pin = sha(self.plan)
+        self.host.register(self.plan, self.pin)
+
+    def ingest(self, expected, run=None, pin=None):
+        f = self.fixture
+        return self.host.ingest(run or self.plan["run"], pin or self.pin, "Q1",
+                                f.directory, f.ledger, expected.capture_digest,
+                                expected.review_digest)
+
+    def test_roundtrip_and_restart(self):
+        e = self.fixture.review()
+        self.assertEqual(self.ingest(e), {"Q1": "Evidenced"})
+        second = Coordinator(self.database, self.binary)
+        try:
+            self.assertEqual(second.status("run-1", self.pin), {"Q1": "Evidenced"})
+        finally:
+            second.close()
+
+    def test_replay_across_runs(self):
+        e = self.fixture.review()
+        self.ingest(e)
+        other = dict(self.plan, run="run-2")
+        other_pin = sha(other)
+        self.host.register(other, other_pin)
+        with self.assertRaisesRegex(Rejected, "artifact already consumed"):
+            self.ingest(e, "run-2", other_pin)
+        self.assertEqual(self.host.status("run-2", other_pin), {"Q1": "Pending"})
+
+    def test_review_insufficient(self):
+        e = self.fixture.review("INSUFFICIENT")
+        self.assertEqual(self.ingest(e), {"Q1": "Failed"})
+
+    def test_plan_pin(self):
+        with self.assertRaisesRegex(Rejected, "unapproved plan"):
+            self.host.register(dict(self.plan, run="other"), self.pin)
+        with self.assertRaisesRegex(Rejected, "unknown or unapproved"):
+            self.host.status("run-1", "0" * 64)
+
+    def test_unready_dependency_rolls_back(self):
+        e = self.fixture.review()
+        first = dict(self.task, id="first")
+        second = dict(self.task, deps=["first"])
+        other = dict(self.plan, run="run-2", tasks=[first, second])
+        pin = sha(other)
+        self.host.register(other, pin)
+        with self.assertRaisesRegex(Rejected, "Rust rejected transition"):
+            self.ingest(e, "run-2", pin)
+        self.assertEqual(self.host.status("run-2", pin),
+                         {"Q1": "Pending", "first": "Pending"})
+        self.assertEqual(self.ingest(e), {"Q1": "Evidenced"})
+
+    def test_cycle_rejected(self):
+        other = dict(self.plan, run="cycle", tasks=[dict(self.task, deps=["Q1"])])
+        with self.assertRaisesRegex(Rejected, "Rust rejected transition"):
+            self.host.register(other, sha(other))
+
+    def test_corrupted_artifact_rolls_back(self):
+        e = self.fixture.review()
+        (self.fixture.directory / "stdout.log").write_text("changed")
+        with self.assertRaises(Rejected):
+            self.ingest(e)
+        self.assertEqual(self.host.status("run-1", self.pin), {"Q1": "Pending"})
+
+if __name__ == "__main__":
+    unittest.main()
