@@ -74,3 +74,25 @@ jobs:
             _veor/evidence/current/self-deny-receipt.json
             _veor/evidence/current/self-deny-receipt.pub.pem
           if-no-files-found: warn
+  operator-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build exact operator binary
+        run: cargo build --manifest-path rust-qa/Cargo.toml --locked --bin qa-replay
+      - name: Run process-level black-box acceptance
+        env:
+          QA_REPLAY_BINARY: ${{ github.workspace }}/rust-qa/target/debug/qa-replay
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-acceptance"
+          python3 -B skill/wincreator/scripts/quick_prove.py "The documented operator CLI passes declared end-to-end acceptance and negative cases" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-acceptance/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-acceptance/attestations" -- python3 -B rust-qa/acceptance/operator_acceptance.py
+      - name: Retain acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-operator-pending-proof
+          path: ${{ runner.temp }}/qa-acceptance
+          if-no-files-found: warn
