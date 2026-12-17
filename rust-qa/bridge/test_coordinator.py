@@ -31,8 +31,15 @@ class CoordinatorTests(unittest.TestCase):
     def reserve(self, run=None, pin=None, task="Q1"):
         return self.host.reserve(run or self.plan["run"], pin or self.pin, task)
 
+    def capture(self, run=None, pin=None, task="Q1"):
+        f=self.fixture
+        return self.host.capture(run or self.plan["run"],pin or self.pin,task,
+                                 f.directory,f.ledger,f.capture["digest"]["value"])
+
     def proof(self, ticket, verdict="EVIDENCED"):
         self.fixture.capture_for(ticket["claim_id"])
+        self.assertEqual(self.capture(ticket["run"],ticket["plan_pin"],ticket["task"])[ticket["task"]],
+                         "AwaitingReview")
         return self.fixture.review(verdict)
 
     def ingest(self, expected, run=None, pin=None, task="Q1"):
@@ -64,7 +71,7 @@ class CoordinatorTests(unittest.TestCase):
         self.host.register(other, other_pin)
         self.reserve("run-2", other_pin)
         with self.assertRaisesRegex(Rejected, "artifact already consumed"):
-            self.ingest(e, "run-2", other_pin)
+            self.capture("run-2", other_pin)
         self.assertEqual(self.host.status("run-2", other_pin), {"Q1": "Running"})
 
     def test_review_insufficient(self):
@@ -100,19 +107,19 @@ class CoordinatorTests(unittest.TestCase):
             self.host.register(other, sha(other))
 
     def test_corrupted_artifact_rolls_back(self):
-        e = self.proof(self.reserve())
+        ticket=self.reserve()
+        self.fixture.capture_for(ticket["claim_id"])
         (self.fixture.directory / "stdout.log").write_text("changed")
         with self.assertRaises(Rejected):
-            self.ingest(e)
+            self.capture()
         self.assertEqual(self.host.status("run-1", self.pin), {"Q1": "Running"})
 
     def test_proof_before_reservation_rejected(self):
-        e = self.fixture.review()
         with self.assertRaisesRegex(Rejected, "task not reserved"):
-            self.ingest(e)
+            self.capture()
         ticket = self.reserve()
         with self.assertRaisesRegex(Rejected, "claim mismatch"):
-            self.ingest(e)
+            self.capture()
         self.assertEqual(self.ingest(self.proof(ticket)), {"Q1": "Evidenced"})
 
     def test_interrupt_never_retries(self):
@@ -120,11 +127,23 @@ class CoordinatorTests(unittest.TestCase):
         e = self.proof(ticket)
         self.assertEqual(self.host.interrupt("run-1",self.pin,"Q1","lost runner"),
                          {"Q1":"Escalated"})
-        with self.assertRaisesRegex(Rejected,"task not reserved"):
+        with self.assertRaisesRegex(Rejected,"task not awaiting review"):
             self.ingest(e)
         with self.assertRaisesRegex(Rejected,"task not reservable"):
             self.reserve()
         self.assertEqual(self.host.ready("run-1",self.pin),[])
+
+    def test_capture_alone_never_unlocks_dependency(self):
+        ticket=self.reserve()
+        self.fixture.capture_for(ticket["claim_id"])
+        self.assertEqual(self.capture(),{"Q1":"AwaitingReview"})
+        self.assertEqual(self.host.ready("run-1",self.pin),[])
+        second=Coordinator(self.database,self.binary)
+        try:
+            self.assertEqual(second.status("run-1",self.pin),{"Q1":"AwaitingReview"})
+        finally:
+            second.close()
+        self.assertEqual(self.ingest(self.fixture.review()),{"Q1":"Evidenced"})
 
     def test_two_failures_new_nonce_and_escalate(self):
         t1=self.reserve()
