@@ -12,7 +12,7 @@ import secrets
 import sqlite3
 import subprocess
 
-from verify_bundle import Expected, Rejected, verify_bundle
+from verify_bundle import CaptureExpected, Expected, Rejected, verify_capture_only, verify_bundle
 
 
 def canonical(obj):
@@ -86,9 +86,11 @@ class Coordinator:
         CREATE TABLE IF NOT EXISTS reservations(
           run TEXT NOT NULL REFERENCES runs(run), task TEXT NOT NULL,
           attempt INTEGER NOT NULL, claim_id TEXT NOT NULL UNIQUE,
-          finished INTEGER NOT NULL DEFAULT 0, interruption TEXT,
+          finished INTEGER NOT NULL DEFAULT 0, interruption TEXT, capture_digest TEXT,
           PRIMARY KEY(run,task,attempt));
         """)
+        if "capture_digest" not in {row[1] for row in self.db.execute("PRAGMA table_info(reservations)")}:
+            self.db.execute("ALTER TABLE reservations ADD COLUMN capture_digest TEXT")
 
     def close(self):
         self.db.close()
@@ -201,8 +203,40 @@ class Coordinator:
             self.db.execute("ROLLBACK")
             raise
 
+    def capture(self,run,approved_pin,task_id,directory,ledger,capture_pin):
+        """Register a native capture before any review can be accepted."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            plan,wire=self._load(run,approved_pin)
+            task=next((t for t in plan["tasks"] if t["id"]==task_id),None)
+            require(task is not None,"unknown task")
+            states=self._project(plan,approved_pin,wire)
+            require(states[task_id]=="Running","task not reserved")
+            active=self.db.execute(
+                "SELECT claim_id FROM reservations WHERE run=? AND task=? AND finished=0 AND capture_digest IS NULL",
+                (run,task_id)).fetchall()
+            require(len(active)==1,"missing active reservation")
+            require(not self.db.execute("SELECT 1 FROM artifacts WHERE digest=?",(capture_pin,)).fetchone(),
+                    "artifact already consumed")
+            expected=CaptureExpected(plan["remote"],plan["revision"],active[0][0],task["claim"],
+                                     tuple(task["command"]),task["builder"],capture_pin)
+            status=verify_capture_only(directory,ledger,expected)
+            capture_state={"CAPTURED_PASS":"Passed","CAPTURED_FAIL":"Failed","CAPTURE_ERROR":"Error"}[status]
+            batch="\t".join(("C",capture_pin,capture_state))+"\n"
+            projected=self._project(plan,approved_pin,wire+batch)
+            cursor=self.db.execute("INSERT INTO batches(run,wire) VALUES(?,?)",(run,batch))
+            self.db.execute("INSERT INTO artifacts VALUES(?,?)",(capture_pin,cursor.lastrowid))
+            updated=self.db.execute("UPDATE reservations SET capture_digest=?,finished=? WHERE claim_id=? AND finished=0",
+                                    (capture_pin,int(capture_state!="Passed"),active[0][0]))
+            require(updated.rowcount==1,"reservation state changed")
+            self.db.execute("COMMIT")
+            return projected
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
     def ingest(self, run, approved_pin, task_id, directory, ledger, capture_pin, review_pin):
-        """One atomic batch for a previously reserved task.
+        """Accept only a separate review of an already registered capture.
         Pins MUST be independently authenticated by host.
         """
         self.db.execute("BEGIN IMMEDIATE")
@@ -211,31 +245,23 @@ class Coordinator:
             task = next((t for t in plan["tasks"] if t["id"] == task_id), None)
             require(task is not None, "unknown task")
             states = self._project(plan, approved_pin, wire)
-            require(states[task_id] == "Running", "task not reserved")
+            require(states[task_id] == "AwaitingReview", "task not awaiting review")
             active = self.db.execute(
-                "SELECT claim_id FROM reservations WHERE run=? AND task=? AND finished=0",
+                "SELECT claim_id,capture_digest FROM reservations WHERE run=? AND task=? AND finished=0",
                 (run,task_id)).fetchall()
-            require(len(active)==1,"missing active reservation")
-            require(not self.db.execute(
-                "SELECT 1 FROM artifacts WHERE digest IN (?,?)",(capture_pin,review_pin)).fetchone(),
-                "artifact already consumed")
+            require(len(active)==1 and active[0][1]==capture_pin,"capture binding mismatch")
+            require(not self.db.execute("SELECT 1 FROM artifacts WHERE digest=?",(review_pin,)).fetchone(),
+                    "artifact already consumed")
             expected = Expected(plan["remote"], plan["revision"], active[0][0], task["claim"],
                                 tuple(task["command"]), task["builder"], task["reviewer"],
                                 capture_pin, review_pin)
             result = verify_bundle(directory, ledger, expected)
             cap, rev = result.capture_digest, result.review_digest
-            require(cap != rev, "duplicate digest")
-            capture_state = {"CAPTURED_PASS": "Passed", "CAPTURED_FAIL": "Failed",
-                             "CAPTURE_ERROR": "Error"}.get(result.capture_status)
-            require(capture_state is not None, "unknown capture status")
-            lines = ["\t".join(("C", cap, capture_state))]
-            if capture_state == "Passed":
-                lines.append("\t".join(("V", cap, rev, result.reviewer, result.verdict)))
-            batch = "\n".join(lines) + "\n"
+            require(cap != rev and result.capture_status=="CAPTURED_PASS","invalid review binding")
+            batch = "\t".join(("V", cap, rev, result.reviewer, result.verdict))+"\n"
             projected = self._project(plan, approved_pin, wire + batch)
             cursor = self.db.execute("INSERT INTO batches(run,wire) VALUES(?,?)", (run, batch))
-            self.db.executemany("INSERT INTO artifacts VALUES(?,?)",
-                                [(cap, cursor.lastrowid), (rev, cursor.lastrowid)])
+            self.db.execute("INSERT INTO artifacts VALUES(?,?)",(rev,cursor.lastrowid))
             updated=self.db.execute("UPDATE reservations SET finished=1 WHERE claim_id=? AND finished=0",
                                     (active[0][0],))
             require(updated.rowcount==1,"reservation state changed")
