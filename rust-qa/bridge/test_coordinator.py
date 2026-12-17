@@ -2,8 +2,6 @@
 Only fixture identities/authority pins are used. No production authorization.
 """
 import os
-from pathlib import Path
-import tempfile
 import unittest
 
 from coordinator import Coordinator, sha
@@ -30,15 +28,28 @@ class CoordinatorTests(unittest.TestCase):
         self.pin = sha(self.plan)
         self.host.register(self.plan, self.pin)
 
-    def ingest(self, expected, run=None, pin=None):
+    def reserve(self, run=None, pin=None, task="Q1"):
+        return self.host.reserve(run or self.plan["run"], pin or self.pin, task)
+
+    def proof(self, ticket, verdict="EVIDENCED"):
+        self.fixture.capture_for(ticket["claim_id"])
+        return self.fixture.review(verdict)
+
+    def ingest(self, expected, run=None, pin=None, task="Q1"):
         f = self.fixture
-        return self.host.ingest(run or self.plan["run"], pin or self.pin, "Q1",
+        return self.host.ingest(run or self.plan["run"], pin or self.pin, task,
                                 f.directory, f.ledger, expected.capture_digest,
                                 expected.review_digest)
 
     def test_roundtrip_and_restart(self):
-        e = self.fixture.review()
-        self.assertEqual(self.ingest(e), {"Q1": "Evidenced"})
+        ticket = self.reserve()
+        second = Coordinator(self.database, self.binary)
+        try:
+            self.assertEqual(second.status("run-1", self.pin), {"Q1": "Running"})
+            self.assertEqual(second.ready("run-1", self.pin), [])
+        finally:
+            second.close()
+        self.assertEqual(self.ingest(self.proof(ticket)), {"Q1": "Evidenced"})
         second = Coordinator(self.database, self.binary)
         try:
             self.assertEqual(second.status("run-1", self.pin), {"Q1": "Evidenced"})
@@ -46,17 +57,18 @@ class CoordinatorTests(unittest.TestCase):
             second.close()
 
     def test_replay_across_runs(self):
-        e = self.fixture.review()
+        e = self.proof(self.reserve())
         self.ingest(e)
         other = dict(self.plan, run="run-2")
         other_pin = sha(other)
         self.host.register(other, other_pin)
+        self.reserve("run-2", other_pin)
         with self.assertRaisesRegex(Rejected, "artifact already consumed"):
             self.ingest(e, "run-2", other_pin)
-        self.assertEqual(self.host.status("run-2", other_pin), {"Q1": "Pending"})
+        self.assertEqual(self.host.status("run-2", other_pin), {"Q1": "Running"})
 
     def test_review_insufficient(self):
-        e = self.fixture.review("INSUFFICIENT")
+        e = self.proof(self.reserve(),"INSUFFICIENT")
         self.assertEqual(self.ingest(e), {"Q1": "Failed"})
 
     def test_plan_pin(self):
@@ -65,18 +77,22 @@ class CoordinatorTests(unittest.TestCase):
         with self.assertRaisesRegex(Rejected, "unknown or unapproved"):
             self.host.status("run-1", "0" * 64)
 
-    def test_unready_dependency_rolls_back(self):
-        e = self.fixture.review()
+    def test_unready_dependency_and_ordered_chain(self):
         first = dict(self.task, id="first")
         second = dict(self.task, deps=["first"])
         other = dict(self.plan, run="run-2", tasks=[first, second])
         pin = sha(other)
         self.host.register(other, pin)
         with self.assertRaisesRegex(Rejected, "Rust rejected transition"):
-            self.ingest(e, "run-2", pin)
-        self.assertEqual(self.host.status("run-2", pin),
-                         {"Q1": "Pending", "first": "Pending"})
-        self.assertEqual(self.ingest(e), {"Q1": "Evidenced"})
+            self.reserve("run-2", pin)
+        self.assertEqual(self.host.ready("run-2", pin), ["first"])
+        e = self.proof(self.reserve("run-2", pin, "first"))
+        self.assertEqual(self.ingest(e, "run-2", pin, "first"),
+                         {"Q1": "Pending", "first": "Evidenced"})
+        self.assertEqual(self.host.ready("run-2", pin), ["Q1"])
+        e = self.proof(self.reserve("run-2", pin))
+        self.assertEqual(self.ingest(e, "run-2", pin),
+                         {"Q1": "Evidenced", "first": "Evidenced"})
 
     def test_cycle_rejected(self):
         other = dict(self.plan, run="cycle", tasks=[dict(self.task, deps=["Q1"])])
@@ -84,11 +100,41 @@ class CoordinatorTests(unittest.TestCase):
             self.host.register(other, sha(other))
 
     def test_corrupted_artifact_rolls_back(self):
-        e = self.fixture.review()
+        e = self.proof(self.reserve())
         (self.fixture.directory / "stdout.log").write_text("changed")
         with self.assertRaises(Rejected):
             self.ingest(e)
-        self.assertEqual(self.host.status("run-1", self.pin), {"Q1": "Pending"})
+        self.assertEqual(self.host.status("run-1", self.pin), {"Q1": "Running"})
+
+    def test_proof_before_reservation_rejected(self):
+        e = self.fixture.review()
+        with self.assertRaisesRegex(Rejected, "task not reserved"):
+            self.ingest(e)
+        ticket = self.reserve()
+        with self.assertRaisesRegex(Rejected, "claim mismatch"):
+            self.ingest(e)
+        self.assertEqual(self.ingest(self.proof(ticket)), {"Q1": "Evidenced"})
+
+    def test_interrupt_never_retries(self):
+        ticket = self.reserve()
+        e = self.proof(ticket)
+        self.assertEqual(self.host.interrupt("run-1",self.pin,"Q1","lost runner"),
+                         {"Q1":"Escalated"})
+        with self.assertRaisesRegex(Rejected,"task not reserved"):
+            self.ingest(e)
+        with self.assertRaisesRegex(Rejected,"task not reservable"):
+            self.reserve()
+        self.assertEqual(self.host.ready("run-1",self.pin),[])
+
+    def test_two_failures_new_nonce_and_escalate(self):
+        t1=self.reserve()
+        self.ingest(self.proof(t1,"INSUFFICIENT"))
+        t2=self.reserve()
+        self.assertEqual(t2["attempt"],2)
+        self.assertNotEqual(t1["claim_id"],t2["claim_id"])
+        self.assertEqual(self.ingest(self.proof(t2,"INSUFFICIENT")),{"Q1":"Escalated"})
+        with self.assertRaisesRegex(Rejected,"task not reservable"):
+            self.reserve()
 
 if __name__ == "__main__":
     unittest.main()
