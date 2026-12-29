@@ -53,6 +53,8 @@ Does that evidence prove this?  -> EVIDENCED / INSUFFICIENT / DISPROVEN
 
 That separation is the core of the project.
 
+For the rationale and an illustrative IFC quality-check scenario, see [why WinCreator was created: from claims to evidence](https://www.bimcheck-consulting.com/en/blog/wincreator-preuve-agents-ia) by the project's author.
+
 ![Prove → review → gate](docs/assets/flow-prove-review.svg)
 
 ## Standard: same entry point, independent review
