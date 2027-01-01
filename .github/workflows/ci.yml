@@ -174,10 +174,14 @@ jobs:
             ${{ runner.temp }}/release-artifact/dist/wincreator.skill.sha256
           if-no-files-found: error
 
+  qa-gate:
+    name: Rust QA integration and acceptance
+    uses: ./.github/workflows/rust-qa.yml
+
   ci-success:
     name: ci-success
     if: always()
-    needs: [test, official-skill-validation, release-attestation]
+    needs: [test, official-skill-validation, release-attestation, qa-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Require every CI job
@@ -185,3 +189,4 @@ jobs:
           test '${{ needs.test.result }}' = success
           test '${{ needs.official-skill-validation.result }}' = success
           test '${{ needs.release-attestation.result }}' = success
+          test '${{ needs.qa-gate.result }}' = success

@@ -1,0 +1,95 @@
+name: rust-qa
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  state-machine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record actual Rust version
+        run: rustc --version && cargo --version
+      - name: Capture the declared gate with WinCreator Standard
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-proof"
+          python3 skill/wincreator/scripts/quick_prove.py "Rust QA kernel passes its declared state-machine test suite" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-proof/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-proof/attestations" -- cargo test --manifest-path rust-qa/Cargo.toml --locked
+      - name: Build Rust projection binary
+        run: cargo build --manifest-path rust-qa/Cargo.toml --locked --bin qa-replay
+      - name: Capture the native WinCreator bridge integration tests
+        env:
+          QA_REPLAY_BINARY: ${{ github.workspace }}/rust-qa/target/debug/qa-replay
+        run: |
+          python3 skill/wincreator/scripts/quick_prove.py "The native bridge and durable Rust coordinator pass the declared integration tests" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-proof/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-proof/attestations" -- python3 -B -m unittest discover -s rust-qa/bridge -p 'test_*.py' -v
+      - name: Retain evidence for separate review
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-qa-pending-proof
+          path: ${{ runner.temp }}/qa-proof
+          if-no-files-found: warn
+  veor-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: winterbim/veor
+          ref: 87a6fb35ae2203baf2af83abe0ab20cc05e2bb32
+          path: _veor
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned VEOR dependencies without install scripts
+        working-directory: _veor
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Record actual VEOR revision
+        working-directory: _veor
+        run: git rev-parse HEAD
+      - name: Capture actual VEOR boundary and receipt tests
+        env:
+          VEOR_ROOT: ${{ github.workspace }}/_veor
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-veor"
+          python3 -B skill/wincreator/scripts/quick_prove.py "Pinned VEOR live gateway receipts pass the declared binding and isolation-refusal tests" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-veor/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-veor/attestations" -- python3 -B rust-qa/bridge/live_veor.py
+      - name: Retain live gateway evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-veor-pending-proof
+          path: |
+            ${{ runner.temp }}/qa-veor
+            _veor/evidence/current/self-allow-receipt.json
+            _veor/evidence/current/self-allow-receipt.pub.pem
+            _veor/evidence/current/self-deny-receipt.json
+            _veor/evidence/current/self-deny-receipt.pub.pem
+          if-no-files-found: warn
+  operator-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build exact operator binary
+        run: cargo build --manifest-path rust-qa/Cargo.toml --locked --bin qa-replay
+      - name: Run process-level black-box acceptance
+        env:
+          QA_REPLAY_BINARY: ${{ github.workspace }}/rust-qa/target/debug/qa-replay
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-acceptance"
+          python3 -B skill/wincreator/scripts/quick_prove.py "The documented operator CLI passes declared end-to-end acceptance and negative cases" --tier standard --timeout 120 --ledger "$RUNNER_TEMP/qa-acceptance/PROOF_LEDGER.md" --attest-dir "$RUNNER_TEMP/qa-acceptance/attestations" -- python3 -B rust-qa/acceptance/operator_acceptance.py
+      - name: Retain acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-operator-pending-proof
+          path: ${{ runner.temp }}/qa-acceptance
+          if-no-files-found: warn
